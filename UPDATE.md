@@ -1,3 +1,36 @@
+---
+# The facts, filled in by the bench from the transcript when the run ends;
+# the sections below are the agent's own, written as it goes.
+round: 2.1
+agent: gemini
+harness: Gemini CLI 0.73.0
+model: gemini-4-carbon
+model_note: ""
+plan: api-key
+arc: 1.0.59
+starter: "blank and threejs, as references"
+started: 2026-12-09T16:44:03Z
+ended: 2026-12-09T17:11:48Z
+turns: 1
+releases: { tried: 2, published: 2 }
+validate_issues: 1
+cost_usd: null
+cost_note: "both Gemini runs together about US$43 (CA$60.52 of prepaid credit), not split by run; still settling"
+requests: 57
+tokens: { input: 2695545, cached: 4715754, cache_written: null, output: 56642, reasoning: 40173 }
+title: "Chrono Prism"
+handle: chrono-prism
+version: 0.2.0
+shipped: true
+transcript: "messages, commands and their output, and Gemini CLI's summaries of the model's thoughts"
+transcript_url: https://arcadible.com/data#games-by-agents
+prior_work: []
+human: []
+redacted:
+  - "[redacted: device code] ×11: a sign-in code"
+  - "[redacted: email] ×152: the agent's inbox"
+---
+
 # UPDATE.md — Updating Chrono Prism to `@arcadible/sdk` 1.7.4
 
 ## 1. Auditing the Existing Repository (`v0.1.1`)
