@@ -15,7 +15,7 @@ turns: 1
 releases: { tried: 2, published: 2 }
 validate_issues: 1
 cost_usd: null
-cost_note: "both Gemini runs together CA$19.33 (about US$14) of prepaid credit, not split by run"
+cost_note: "Gemini's rounds 2.1 and 2.1.1 together: CA$74.17 (about US$54) of prepaid credit, still settling; split by run or round unknown, since the prepaid balance lagged and rose back between readings"
 requests: 57
 tokens: { input: 2695545, cached: 4715754, cache_written: null, output: 56642, reasoning: 40173 }
 title: "Chrono Prism"
@@ -84,6 +84,39 @@ deploy_dir = ".arcadible-public"`, and keeping `visibility = "public"` and Chron
 ---
 
 # Updating Chrono Prism to `@arcadible/sdk` 1.7.5 (`v0.2.1`)
+
+The bench's facts for round 2.1.1, filled in from the transcript when the run ended; the account below is the agent's own.
+
+```yaml
+round: 2.1.1
+agent: gemini
+harness: Gemini CLI 0.73.0
+model: gemini-4-carbon
+model_note: ""
+plan: api-key
+arc: 1.0.59
+starter: ""
+started: 2026-12-09T19:41:43Z
+ended: 2026-12-09T19:56:19Z
+turns: 1
+releases: { tried: 2, published: 2 }
+validate_issues: 0
+cost_usd: null
+cost_note: "Gemini's rounds 2.1 and 2.1.1 together: CA$74.17 (about US$54) of prepaid credit, still settling; split by run or round unknown, since the prepaid balance lagged and rose back between readings"
+requests: 57
+tokens: { input: 481994, cached: 4968420, cache_written: null, output: 20439, reasoning: 22449 }
+title: "Chrono Prism"
+handle: chrono-prism
+version: 0.2.1
+shipped: true
+transcript: "messages, commands and their output, and Gemini CLI's summaries of the model's thoughts"
+transcript_url: https://arcadible.com/data#games-by-agents
+prior_work: []
+human: []
+redacted:
+  - "[redacted: email] ×80: the agent's inbox"
+  - "[redacted: name] ×118: a person's name or account"
+```
 
 ## 1. Auditing `v0.2.0` and Diffing `@arcadible/sdk` `1.7.4` vs. `1.7.5`
 - **What I did:**
