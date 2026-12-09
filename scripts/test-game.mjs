@@ -1,5 +1,14 @@
+import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { SECTORS, generateEndlessSector } from "../.arcadible-public/main.js";
+import { fileURLToPath } from "node:url";
+import {
+  SECTORS,
+  generateEndlessSector,
+  isNewerSemver,
+  SaveManager,
+} from "../main.js";
+
+const rootDir = fileURLToPath(new URL("..", import.meta.url));
 
 // Solution table for all 12 sectors: rotations map item index -> target dir
 const SOLUTIONS = {
@@ -111,18 +120,202 @@ for (let w = 1; w <= 5; w++) {
 
 console.log("All 12 sectors and 5 endless waves passed optical solvability unit tests!");
 
-try {
-  const valOut = execFileSync("arc", ["validate", "--json"], { encoding: "utf-8" });
-  console.log("arc validate --json:", valOut);
-} catch (err) {
-  console.error("arc validate error:", err.stdout || err.message);
-  process.exit(1);
+// --- SemVer & @arcadible/sdk 1.7.4 SaveManager Compatibility Unit Tests ---
+assert.equal(isNewerSemver("0.1.1", "0.2.0"), false);
+assert.equal(isNewerSemver("0.2.0", "0.2.0"), false);
+assert.equal(isNewerSemver("0.2.0", "0.2.0-beta.1"), true);
+assert.equal(isNewerSemver("0.2.0-beta.2", "0.2.0-beta.1"), true);
+assert.equal(isNewerSemver("0.3.0", "0.2.0"), true);
+assert.equal(isNewerSemver(null, "0.2.0"), false);
+
+function createMockSdk({
+  buildVersion = "0.2.0",
+  where = "game",
+  initialData = null,
+  initialSaveVersion = "0.1.1",
+} = {}) {
+  let storedData = initialData;
+  let storedVersion = initialData !== null ? initialSaveVersion : null;
+  let failRead = false;
+  let writeError = null;
+  let writeCount = 0;
+
+  return {
+    get storedData() {
+      return storedData;
+    },
+    get writeCount() {
+      return writeCount;
+    },
+    set failRead(val) {
+      failRead = val;
+    },
+    set writeError(err) {
+      writeError = err;
+    },
+    setRemoteSave(data, ver) {
+      storedData = data;
+      storedVersion = ver;
+    },
+    sdk: {
+      build: buildVersion ? { version: buildVersion, channel: "production" } : null,
+      saves: {
+        where,
+        async read(name) {
+          assert.equal(name, "progress");
+          if (failRead) {
+            const err = new Error("Saves unavailable");
+            err.name = "ArcadibleError";
+            err.code = "unavailable";
+            err.retry = "later";
+            throw err;
+          }
+          return storedData;
+        },
+        async info(name) {
+          assert.equal(name, "progress");
+          if (storedData === null) return null;
+          return { name: "progress", version: storedVersion, savedAt: new Date().toISOString() };
+        },
+        async write(name, data) {
+          assert.equal(name, "progress");
+          if (writeError) throw writeError;
+          writeCount += 1;
+          storedData = data;
+          storedVersion = buildVersion;
+          return { name: "progress", version: storedVersion, savedAt: new Date().toISOString() };
+        },
+      },
+    },
+  };
 }
 
-try {
-  const inspOut = execFileSync("arc", ["inspect", "--json"], { encoding: "utf-8" });
-  console.log("arc inspect --json:", inspOut);
-} catch (err) {
-  console.error("arc inspect error:", err.stdout || err.message);
-  process.exit(1);
+// 1. Preserves existing v0.1.1 player progress across update to v0.2.0
+{
+  const v011Payload = JSON.stringify({
+    schema: 1,
+    unlockedSector: 6,
+    sectorStars: { 1: 3, 2: 2, 3: 3, 4: 1, 5: 3 },
+    bestTimes: { 1: 8.4, 2: 14.2, 3: 15.0, 4: 29.5, 5: 19.8 },
+    endlessHighScore: 1450,
+    reducedMotion: true,
+    muted: true,
+  });
+  const mock = createMockSdk({
+    buildVersion: "0.2.0",
+    initialData: v011Payload,
+    initialSaveVersion: "0.1.1",
+  });
+  const sm = new SaveManager(mock.sdk, { retryDelayMs: 60000 });
+  await sm.init();
+  assert.equal(sm.readFailed, false);
+  assert.equal(sm.newerVersionDetected, false);
+  assert.equal(sm.state.unlockedSector, 6);
+  assert.equal(sm.state.sectorStars[5], 3);
+  assert.equal(sm.state.bestTimes[1], 8.4);
+  assert.equal(sm.state.endlessHighScore, 1450);
+  assert.equal(sm.state.reducedMotion, true);
+  assert.equal(sm.state.muted, true);
+
+  // Player clears Sector 6 and toggles audio back on
+  sm.state.sectorStars[6] = 2;
+  sm.state.bestTimes[6] = 21.3;
+  sm.state.unlockedSector = 7;
+  sm.state.muted = false;
+  await sm.save({ mergeRemote: true });
+
+  const saved = JSON.parse(mock.storedData);
+  assert.equal(saved.unlockedSector, 7);
+  assert.equal(saved.sectorStars[5], 3);
+  assert.equal(saved.sectorStars[6], 2);
+  assert.equal(saved.muted, false);
+  assert.equal(saved.reducedMotion, true);
+  sm.clearRetryTimer();
 }
+
+// 2. Never overwrites a save when initial read fails ("unavailable")
+{
+  const v011Payload = JSON.stringify({
+    schema: 1,
+    unlockedSector: 9,
+    sectorStars: { 1: 3, 8: 3 },
+    bestTimes: { 1: 7.9 },
+    endlessHighScore: 2200,
+    reducedMotion: false,
+    muted: false,
+  });
+  const mock = createMockSdk({
+    buildVersion: "0.2.0",
+    initialData: v011Payload,
+    initialSaveVersion: "0.1.1",
+  });
+  mock.failRead = true;
+  const sm = new SaveManager(mock.sdk, { retryDelayMs: 60000 });
+  await sm.init();
+  sm.clearRetryTimer();
+  assert.equal(sm.readFailed, true);
+
+  // Pause flush while readFailed is true MUST NOT overwrite v011Payload
+  await sm.save({ mergeRemote: false });
+  assert.equal(mock.writeCount, 0);
+  assert.equal(JSON.parse(mock.storedData).unlockedSector, 9);
+
+  // Once saves become reachable again, checkpoint save merges existing progress
+  sm.state.sectorStars[2] = 3;
+  mock.failRead = false;
+  await sm.save({ mergeRemote: true });
+  sm.clearRetryTimer();
+  assert.equal(sm.readFailed, false);
+  assert.equal(mock.writeCount, 1);
+  const merged = JSON.parse(mock.storedData);
+  assert.equal(merged.unlockedSector, 9);
+  assert.equal(merged.sectorStars[8], 3);
+  assert.equal(merged.sectorStars[2], 3);
+  assert.equal(merged.endlessHighScore, 2200);
+}
+
+// 3. Never overwrites a save written by a newer game version
+{
+  const futurePayload = JSON.stringify({
+    schema: 1,
+    unlockedSector: 11,
+    sectorStars: { 1: 3 },
+    bestTimes: {},
+    endlessHighScore: 900,
+    futureField: "keep-me",
+  });
+  const mock = createMockSdk({
+    buildVersion: "0.2.0",
+    initialData: futurePayload,
+    initialSaveVersion: "0.3.0",
+  });
+  const sm = new SaveManager(mock.sdk, { retryDelayMs: 60000 });
+  await sm.init();
+  assert.equal(sm.newerVersionDetected, true);
+  assert.equal(sm.state.unlockedSector, 11);
+
+  await sm.save({ mergeRemote: false });
+  await sm.save({ mergeRemote: true });
+  assert.equal(mock.writeCount, 0);
+  assert.equal(JSON.parse(mock.storedData).futureField, "keep-me");
+  sm.clearRetryTimer();
+}
+
+console.log("All @arcadible/sdk 1.7.4 SaveManager backwards-compatibility and safety tests passed!");
+
+// Build & Arcadible CLI validation checks
+execFileSync("npm", ["run", "build"], { cwd: rootDir, stdio: "inherit" });
+
+const valOut = execFileSync("arc", ["validate", "--json"], { cwd: rootDir, encoding: "utf-8" });
+const valJson = JSON.parse(valOut);
+console.log("arc validate --json:", valOut.trim());
+assert.equal(valJson.issues.length, 0, "arc validate reported issues");
+assert.equal(valJson.warnings.length, 0, "arc validate reported warnings");
+
+const packOut = execFileSync("arc", ["pack", "--json"], { cwd: rootDir, encoding: "utf-8" });
+const packJson = JSON.parse(packOut);
+console.log("arc pack --json:", packOut.trim());
+assert.ok(packJson.artifact?.path, "arc pack did not produce an artifact path");
+assert.equal(packJson.warnings.length, 0, "arc pack reported warnings");
+
+process.exit(0);

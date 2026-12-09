@@ -1,4 +1,8 @@
 // Chrono Prism — Original Optical-Temporal Arcade Puzzle Game for Arcadible
+// Updated for @arcadible/sdk 1.7.4 (splash lifecycle, saves across versions,
+// Arcadible pause/resume, and player identity).
+
+import { arcadible, isArcadibleError } from "@arcadible/sdk";
 
 const VIRTUAL_W = 1280;
 const VIRTUAL_H = 720;
@@ -121,7 +125,7 @@ export const SECTORS = [
     playerStart: { c: 5, r: 5 },
     items: [
       { type: "emitter", c: 2, r: 2, dir: 0, color: "cyan" },
-      { type: "splitter", c: 6, r: 2, dir: 1 }, // outputs South(1) and North(3) -> rotate to 0 (East & West) or keep 1? Wait: if splitter is at (6,2), we want East(0) and South(1)! So let's use Chromatic or 2 prisms!
+      { type: "splitter", c: 6, r: 2, dir: 1 }, // outputs South(1) and North(3)
       { type: "prism", c: 6, r: 0, dir: 1 }, // North branch hits (6,0) -> rotate to 0 (East)
       { type: "resonator", c: 12, r: 0, color: "cyan" },
       { type: "shifter", c: 6, r: 5, color: "gold" },
@@ -276,12 +280,67 @@ export function generateEndlessSector(waveNumber) {
   };
 }
 
+// SemVer 2.0.0 comparator: returns true when savedVersion is strictly newer than currentVersion
+export function isNewerSemver(savedVersion, currentVersion) {
+  if (typeof savedVersion !== "string" || typeof currentVersion !== "string") {
+    return false;
+  }
+  if (savedVersion === currentVersion) return false;
+  const parse = (v) => {
+    const cleaned = v.trim().replace(/^v/i, "").split("+", 1)[0];
+    const [core = "", pre] = cleaned.split("-", 2);
+    const nums = core.split(".").map((n) => Number(n));
+    if (nums.length < 3 || nums.some((n) => !Number.isFinite(n))) return null;
+    return { nums, pre: pre === undefined ? null : pre.split(".") };
+  };
+  const a = parse(savedVersion);
+  const b = parse(currentVersion);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i++) {
+    if (a.nums[i] !== b.nums[i]) return a.nums[i] > b.nums[i];
+  }
+  if (a.pre === null && b.pre === null) return false;
+  if (a.pre === null) return true;
+  if (b.pre === null) return false;
+  const len = Math.max(a.pre.length, b.pre.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= a.pre.length) return false;
+    if (i >= b.pre.length) return true;
+    const ai = a.pre[i];
+    const bi = b.pre[i];
+    if (ai === bi) continue;
+    const an = /^\d+$/.test(ai) ? Number(ai) : null;
+    const bn = /^\d+$/.test(bi) ? Number(bi) : null;
+    if (an !== null && bn !== null) return an > bn;
+    if (an !== null) return false;
+    if (bn !== null) return true;
+    return ai > bi;
+  }
+  return false;
+}
+
 // Web Audio Synthesizer
 class SoundEngine {
   constructor() {
     this.ctx = null;
     this.muted = false;
     this.initialized = false;
+    this.pendingTimers = new Set();
+  }
+
+  schedule(fn, delayMs) {
+    const id = setTimeout(() => {
+      this.pendingTimers.delete(id);
+      fn();
+    }, delayMs);
+    this.pendingTimers.add(id);
+  }
+
+  clearTimers() {
+    for (const id of this.pendingTimers) {
+      clearTimeout(id);
+    }
+    this.pendingTimers.clear();
   }
 
   unlock() {
@@ -298,6 +357,7 @@ class SoundEngine {
   }
 
   suspend() {
+    this.clearTimers();
     if (this.ctx && this.ctx.state === "running") {
       this.ctx.suspend().catch(() => {});
     }
@@ -342,20 +402,22 @@ class SoundEngine {
 
   playRewind() {
     this.playTone(783.99, 0.35, "sawtooth", 0.1, 196.0);
-    setTimeout(() => this.playTone(587.33, 0.25, "sine", 0.12, 293.66), 80);
+    this.schedule(() => this.playTone(587.33, 0.25, "sine", 0.12, 293.66), 80);
   }
 
   playSectorClear() {
     const notes = [523.25, 659.25, 783.99, 1046.5];
     notes.forEach((n, idx) => {
-      setTimeout(() => this.playTone(n, 0.28, "triangle", 0.15), idx * 90);
+      this.schedule(() => this.playTone(n, 0.28, "triangle", 0.15), idx * 90);
     });
   }
 }
 
-// Arcadible SDK Save Manager
-class SaveManager {
-  constructor() {
+// Arcadible SDK Save Manager (compatible with v0.1.0 / v0.1.1 "progress" saves)
+export class SaveManager {
+  constructor(sdk = arcadible, { retryDelayMs = 2500 } = {}) {
+    this.sdk = sdk;
+    this.retryDelayMs = retryDelayMs;
     this.SCHEMA_VERSION = 1;
     this.SAVE_KEY = "progress";
     this.state = {
@@ -364,47 +426,97 @@ class SaveManager {
       sectorStars: {},
       bestTimes: {},
       endlessHighScore: 0,
-      reducedMotion: window.matchMedia
-        ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        : false,
+      reducedMotion:
+        typeof window !== "undefined" && window.matchMedia
+          ? window.matchMedia("(prefers-reduced-motion: reduce)").matches
+          : false,
       muted: false,
     };
     this.memoryOnlyNotice = false;
     this.storageFullNotice = false;
     this.ready = false;
+    this.readFailed = false;
     this.newerVersionDetected = false;
     this.retryTimer = null;
+    this.saveChain = Promise.resolve();
+  }
+
+  clearRetryTimer() {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
+  shouldRetry(err) {
+    if (isArcadibleError(err)) {
+      return err.retry === "yes" || err.retry === "later";
+    }
+    return true;
+  }
+
+  scheduleRetry(err, fn) {
+    if (!this.shouldRetry(err) || this.retryTimer) return;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      fn();
+    }, this.retryDelayMs);
   }
 
   async init() {
-    const sdk = window.arcadible;
+    const sdk = this.sdk;
     if (!sdk || !sdk.saves) {
       this.ready = true;
       return;
     }
+    if (sdk.saves.where === "memory") {
+      this.memoryOnlyNotice = true;
+    }
     try {
-      await sdk.ready;
-      if (sdk.saves.where === "memory") {
-        this.memoryOnlyNotice = true;
-      }
       const raw = await sdk.saves.read(this.SAVE_KEY);
-      if (raw) {
+      if (raw !== null) {
+        const info = await sdk.saves.info(this.SAVE_KEY);
+        if (isNewerSemver(info?.version, sdk.build?.version)) {
+          this.newerVersionDetected = true;
+        }
         this.mergeLoaded(raw);
       }
+      this.readFailed = false;
     } catch (err) {
-      // Do not overwrite or reset if saves couldn't be reached at startup
+      // A failed read is NOT an empty save: never overwrite unreachable progress.
+      this.readFailed = true;
       console.warn("Save load warning:", err);
+      this.scheduleRetry(err, () => this.retryInit());
     }
     this.ready = true;
   }
 
-  mergeLoaded(raw) {
+  async retryInit() {
+    if (!this.readFailed || !this.sdk || !this.sdk.saves) return;
+    try {
+      const raw = await this.sdk.saves.read(this.SAVE_KEY);
+      if (raw !== null) {
+        const info = await this.sdk.saves.info(this.SAVE_KEY);
+        if (isNewerSemver(info?.version, this.sdk.build?.version)) {
+          this.newerVersionDetected = true;
+        }
+        this.mergeLoaded(raw);
+      }
+      this.readFailed = false;
+      if (!this.newerVersionDetected) {
+        await this.save({ mergeRemote: false });
+      }
+    } catch (err) {
+      this.scheduleRetry(err, () => this.retryInit());
+    }
+  }
+
+  mergeLoaded(raw, { preserveLocalPreferences = false } = {}) {
     try {
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== "object") return;
       if (typeof parsed.schema === "number" && parsed.schema > this.SCHEMA_VERSION) {
         this.newerVersionDetected = true;
-        return;
       }
       this.state.unlockedSector = Math.max(
         this.state.unlockedSector,
@@ -428,42 +540,78 @@ class SaveManager {
         this.state.endlessHighScore,
         Number(parsed.endlessHighScore) || 0
       );
-      if (typeof parsed.muted === "boolean") {
-        this.state.muted = parsed.muted;
-      }
-      if (typeof parsed.reducedMotion === "boolean") {
-        this.state.reducedMotion = parsed.reducedMotion;
+      if (!preserveLocalPreferences) {
+        if (typeof parsed.muted === "boolean") {
+          this.state.muted = parsed.muted;
+        }
+        if (typeof parsed.reducedMotion === "boolean") {
+          this.state.reducedMotion = parsed.reducedMotion;
+        }
       }
     } catch {
       // Ignore malformed JSON
     }
   }
 
-  async save() {
+  save({ mergeRemote = true } = {}) {
+    const task = this.saveChain.then(() => this.performSave({ mergeRemote }));
+    this.saveChain = task.catch(() => {});
+    return task;
+  }
+
+  async performSave({ mergeRemote = true } = {}) {
     if (this.newerVersionDetected) return;
-    const sdk = window.arcadible;
+    const sdk = this.sdk;
     if (!sdk || !sdk.saves) return;
-    try {
-      await sdk.ready;
-      const existing = sdk.saves.readSync ? sdk.saves.readSync(this.SAVE_KEY) : null;
-      if (existing) {
-        this.mergeLoaded(existing);
+
+    // Never overwrite a save we couldn't read at startup until reading succeeds.
+    if (this.readFailed) {
+      if (!mergeRemote) return;
+      try {
+        const raw = await sdk.saves.read(this.SAVE_KEY);
+        if (raw !== null) {
+          const info = await sdk.saves.info(this.SAVE_KEY);
+          if (isNewerSemver(info?.version, sdk.build?.version)) {
+            this.newerVersionDetected = true;
+          }
+          this.mergeLoaded(raw, { preserveLocalPreferences: true });
+        }
+        this.readFailed = false;
+      } catch (err) {
+        this.scheduleRetry(err, () => this.save({ mergeRemote: true }));
+        return;
       }
       if (this.newerVersionDetected) return;
+    } else if (mergeRemote) {
+      // Merge progress from any other open tab before writing, without clobbering
+      // preference toggles changed during this session.
+      try {
+        const existing = await sdk.saves.read(this.SAVE_KEY);
+        if (existing !== null) {
+          const info = await sdk.saves.info(this.SAVE_KEY);
+          if (isNewerSemver(info?.version, sdk.build?.version)) {
+            this.newerVersionDetected = true;
+            return;
+          }
+          this.mergeLoaded(existing, { preserveLocalPreferences: true });
+          if (this.newerVersionDetected) return;
+        }
+      } catch (err) {
+        this.scheduleRetry(err, () => this.save({ mergeRemote: true }));
+        return;
+      }
+    }
+
+    try {
       const payload = JSON.stringify(this.state);
       await sdk.saves.write(this.SAVE_KEY, payload);
       this.storageFullNotice = false;
+      this.clearRetryTimer();
     } catch (err) {
-      const code = err && err.code ? err.code : "unavailable";
-      if (code === "full") {
+      if (isArcadibleError(err) && err.code === "full") {
         this.storageFullNotice = true;
-      } else if (!["invalid", "too_large", "too_many", "unsupported"].includes(code)) {
-        if (!this.retryTimer) {
-          this.retryTimer = setTimeout(() => {
-            this.retryTimer = null;
-            this.save();
-          }, 2500);
-        }
+      } else {
+        this.scheduleRetry(err, () => this.save({ mergeRemote }));
       }
     }
   }
@@ -475,11 +623,18 @@ export class ChronoPrismGame {
     this.ctx = canvas.getContext("2d");
     this.sound = new SoundEngine();
     this.saves = new SaveManager();
+    this.playerProfile = null;
 
     this.scale = 1;
     this.offsetX = 0;
     this.offsetY = 0;
     this.safeInsets = { top: 0, right: 0, bottom: 0, left: 0 };
+
+    // Lifecycle & animation loop state
+    this.arcadiblePaused = false;
+    this.frameId = 0;
+    this.lastFrameTime = 0;
+    this.accumulator = 0;
 
     // Input tracking
     this.lastInputType = "keyboard"; // "keyboard" | "mouse" | "gamepad" | "touch"
@@ -490,10 +645,12 @@ export class ChronoPrismGame {
     this.keysDown = new Set();
     this.mousePos = { x: VIRTUAL_W / 2, y: VIRTUAL_H / 2, active: false };
     this.touchStick = { active: false, id: null, startX: 0, startY: 0, dx: 0, dy: 0 };
+    this.gamepadAxisX = 0;
+    this.gamepadAxisY = 0;
     this.gamepadPrevButtons = [];
 
     // Game state
-    this.mode = "playing"; // Starts immediately interactive on Sector 1! ("playing" | "paused" | "sector_select" | "victory")
+    this.mode = "playing"; // "playing" | "paused" | "sector_select" | "victory"
     this.isEndless = false;
     this.endlessWave = 1;
     this.endlessScore = 0;
@@ -510,7 +667,7 @@ export class ChronoPrismGame {
     this.particles = [];
 
     // Chrono Rewind history & Time Echo clones
-    this.history = []; // ring buffer of { t, x, y, rotations: [{idx, dir}] }
+    this.history = []; // ring buffer of { x, y, rotations: [{id, dir}] }
     this.pendingRotations = [];
     this.echoes = []; // max 2 active echoes
 
@@ -518,6 +675,20 @@ export class ChronoPrismGame {
     this.uiButtons = [];
 
     this.loadSector(0, false);
+  }
+
+  clearHeldInput() {
+    this.keysDown.clear();
+    this.mousePos.active = false;
+    this.touchStick.active = false;
+    this.touchStick.id = null;
+    this.touchStick.dx = 0;
+    this.touchStick.dy = 0;
+    this.gamepadAxisX = 0;
+    this.gamepadAxisY = 0;
+    this.gamepadPrevButtons = [];
+    this.player.vx = 0;
+    this.player.vy = 0;
   }
 
   gridToWorld(c, r) {
@@ -639,7 +810,6 @@ export class ChronoPrismGame {
             if (!blocker.open) {
               break;
             }
-            // Open gates let the beam continue!
           } else if (blocker.type === "prism") {
             queue.push({
               c: nextC,
@@ -756,7 +926,6 @@ export class ChronoPrismGame {
       );
       this.recalculateBeams();
     } else {
-      // Harmonic pulse visual
       this.sound.playTone(440, 0.08, "sine", 0.08, 660);
       this.spawnBurst(this.player.x, this.player.y, "#38bdf8", 8);
     }
@@ -767,7 +936,6 @@ export class ChronoPrismGame {
     if (this.mode !== "playing") return;
     if (this.history.length < 5) return;
 
-    // Create a Time Echo from the recorded 5-second history slice
     const recordedFrames = this.history.map((f) => ({
       x: f.x,
       y: f.y,
@@ -785,7 +953,6 @@ export class ChronoPrismGame {
       this.echoes.shift();
     }
 
-    // Rewind player position to the start of the recorded slice
     const startFrame = recordedFrames[0];
     this.player.x = startFrame.x;
     this.player.y = startFrame.y;
@@ -793,7 +960,6 @@ export class ChronoPrismGame {
     this.pendingRotations = [];
     this.rewindFlash = 1.0;
 
-    // Reset all existing echoes to replay from frame 0 in sync
     for (const echo of this.echoes) {
       echo.cursor = 0;
       echo.active = true;
@@ -837,6 +1003,7 @@ export class ChronoPrismGame {
   }
 
   update(dt) {
+    if (this.arcadiblePaused) return;
     this.pollGamepad();
 
     if (this.mode !== "playing") return;
@@ -845,7 +1012,6 @@ export class ChronoPrismGame {
     if (this.bannerTimer > 0) this.bannerTimer = Math.max(0, this.bannerTimer - dt);
     if (this.rewindFlash > 0) this.rewindFlash = Math.max(0, this.rewindFlash - dt * 2.5);
 
-    // Compute movement input vector
     let ix = 0;
     let iy = 0;
 
@@ -890,7 +1056,6 @@ export class ChronoPrismGame {
       Math.min(GRID_OFFSET_Y + GRID_ROWS * TILE_SIZE - 20, this.player.y + this.player.vy * dt)
     );
 
-    // Check wall collisions
     let canX = true;
     let canY = true;
     for (const it of this.items) {
@@ -906,7 +1071,6 @@ export class ChronoPrismGame {
       this.player.angle = Math.atan2(iy, ix);
     }
 
-    // Record history frame (60Hz cap, keep last 300 frames = 5 seconds)
     this.history.push({
       x: this.player.x,
       y: this.player.y,
@@ -917,7 +1081,6 @@ export class ChronoPrismGame {
       this.history.shift();
     }
 
-    // Advance Time Echoes
     let echoRotated = false;
     for (const echo of this.echoes) {
       if (!echo.active || echo.frames.length === 0) continue;
@@ -938,7 +1101,6 @@ export class ChronoPrismGame {
       }
     }
 
-    // Check Phase Pads (held by Player or any Time Echo)
     const activeGates = new Set();
     for (const it of this.items) {
       if (it.type === "pad") {
@@ -977,7 +1139,6 @@ export class ChronoPrismGame {
       this.recalculateBeams();
     }
 
-    // Check if all resonators are energized
     const resonators = this.items.filter((i) => i.type === "resonator");
     const allLit = resonators.length > 0 && resonators.every((r) => r.energized);
 
@@ -990,7 +1151,6 @@ export class ChronoPrismGame {
       this.chargeProgress = Math.max(0, this.chargeProgress - dt * 1.5);
     }
 
-    // Update particles
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
       p.x += p.vx * dt;
@@ -1019,7 +1179,7 @@ export class ChronoPrismGame {
       if (this.endlessScore > this.saves.state.endlessHighScore) {
         this.saves.state.endlessHighScore = this.endlessScore;
       }
-      this.saves.save();
+      this.saves.save({ mergeRemote: true });
     } else {
       const secNum = this.currentSectorIndex + 1;
       const stars =
@@ -1043,12 +1203,12 @@ export class ChronoPrismGame {
           secNum + 1
         );
       }
-      this.saves.save();
+      this.saves.save({ mergeRemote: true });
     }
   }
 
   pollGamepad() {
-    if (!navigator.getGamepads) return;
+    if (this.arcadiblePaused || !navigator.getGamepads) return;
     const pads = navigator.getGamepads();
     if (!pads) return;
     this.gamepadAxisX = 0;
@@ -1062,7 +1222,6 @@ export class ChronoPrismGame {
         this.gamepadAxisY = ax1;
         this.lastInputType = "gamepad";
       }
-      // D-pad buttons 12..15
       if (pad.buttons[12]?.pressed) { this.gamepadAxisY = -1; this.lastInputType = "gamepad"; }
       if (pad.buttons[13]?.pressed) { this.gamepadAxisY = 1; this.lastInputType = "gamepad"; }
       if (pad.buttons[14]?.pressed) { this.gamepadAxisX = -1; this.lastInputType = "gamepad"; }
@@ -1095,7 +1254,7 @@ export class ChronoPrismGame {
     if (this.mode === "playing") {
       this.mode = "paused";
       this.sound.suspend();
-      this.saves.save();
+      this.saves.save({ mergeRemote: true });
     } else if (this.mode === "paused" || this.mode === "sector_select") {
       this.mode = "playing";
       this.sound.resume();
@@ -1106,15 +1265,12 @@ export class ChronoPrismGame {
     const ctx = this.ctx;
     ctx.save();
 
-    // Clear full canvas with deep cosmic background
     ctx.fillStyle = "#070913";
     ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
 
-    // Transform into virtual 1280x720 coordinate system
     ctx.translate(this.offsetX, this.offsetY);
     ctx.scale(this.scale, this.scale);
 
-    // Background radial glow
     const bgGrad = ctx.createRadialGradient(
       VIRTUAL_W * 0.5,
       VIRTUAL_H * 0.5,
@@ -1128,7 +1284,6 @@ export class ChronoPrismGame {
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, VIRTUAL_W, VIRTUAL_H);
 
-    // Draw subtle harmonic arena grid
     ctx.strokeStyle = "rgba(56, 189, 248, 0.08)";
     ctx.lineWidth = 1;
     for (let c = 0; c <= GRID_COLS; c++) {
@@ -1146,7 +1301,6 @@ export class ChronoPrismGame {
       ctx.stroke();
     }
 
-    // Arena border
     ctx.strokeStyle = "rgba(34, 211, 238, 0.28)";
     ctx.lineWidth = 2;
     ctx.strokeRect(
@@ -1156,7 +1310,6 @@ export class ChronoPrismGame {
       GRID_ROWS * TILE_SIZE
     );
 
-    // Draw Laser Beams (underneath crystal nodes for crisp junctions)
     for (const b of this.beams) {
       const cInfo = COLORS[b.color] || COLORS.cyan;
       ctx.save();
@@ -1186,7 +1339,6 @@ export class ChronoPrismGame {
 
     const nearestTarget = this.findNearestInteractive(this.player.x, this.player.y);
 
-    // Draw Arena Items
     for (const it of this.items) {
       const pos = this.gridToWorld(it.c, it.r);
       ctx.save();
@@ -1268,7 +1420,6 @@ export class ChronoPrismGame {
         ctx.closePath();
         ctx.fill();
         ctx.stroke();
-        // Direction indicators for Cyan (0) and Magenta (+90 deg)
         ctx.fillStyle = "#22d3ee";
         ctx.fillRect(10, -3, 12, 6);
         ctx.fillStyle = "#f43f5e";
@@ -1327,7 +1478,6 @@ export class ChronoPrismGame {
       ctx.restore();
     }
 
-    // Draw Time Echo Clones
     for (let i = 0; i < this.echoes.length; i++) {
       const echo = this.echoes[i];
       if (!echo.active) continue;
@@ -1349,7 +1499,6 @@ export class ChronoPrismGame {
       ctx.restore();
     }
 
-    // Draw Player (Prism Core)
     ctx.save();
     ctx.translate(this.player.x, this.player.y);
     ctx.rotate(this.player.angle);
@@ -1371,7 +1520,6 @@ export class ChronoPrismGame {
     ctx.fill();
     ctx.restore();
 
-    // Draw Particles
     for (const p of this.particles) {
       ctx.save();
       ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
@@ -1382,13 +1530,11 @@ export class ChronoPrismGame {
       ctx.restore();
     }
 
-    // Rewind flash overlay
     if (this.rewindFlash > 0 && !this.saves.state.reducedMotion) {
       ctx.fillStyle = `rgba(244, 63, 94, ${this.rewindFlash * 0.22})`;
       ctx.fillRect(0, 0, VIRTUAL_W, VIRTUAL_H);
     }
 
-    // Render HUD & interactive buttons inside safe area
     this.renderHUD(ctx);
 
     ctx.restore();
@@ -1401,14 +1547,12 @@ export class ChronoPrismGame {
     const padT = 16 + this.safeInsets.top;
     const padB = 16 + this.safeInsets.bottom;
 
-    // Top Header Bar
     ctx.fillStyle = "rgba(15, 23, 42, 0.85)";
     ctx.strokeStyle = "rgba(56, 189, 248, 0.3)";
     ctx.lineWidth = 1.5;
     ctx.fillRect(padL, padT, VIRTUAL_W - padL - padR, 54);
     ctx.strokeRect(padL, padT, VIRTUAL_W - padL - padR, 54);
 
-    // Title & Current Sector
     ctx.fillStyle = "#22d3ee";
     ctx.font = "bold 20px sans-serif";
     ctx.textAlign = "left";
@@ -1422,7 +1566,6 @@ export class ChronoPrismGame {
     ctx.font = "13px sans-serif";
     ctx.fillText(this.sectorMeta.subtitle, padL + 16, padT + 40);
 
-    // Timer & Charge Progress
     ctx.textAlign = "right";
     ctx.fillStyle = "#f8fafc";
     ctx.font = "bold 16px sans-serif";
@@ -1431,7 +1574,6 @@ export class ChronoPrismGame {
       : `Time: ${this.sectorTime.toFixed(1)}s`;
     ctx.fillText(timeText, VIRTUAL_W - padR - 290, padT + 27);
 
-    // Top-right HUD Buttons: Rewind, Sectors, Endless, Pause
     const addBtn = (id, label, x, y, w, h, accent = "#22d3ee") => {
       this.uiButtons.push({ id, x, y, w, h });
       ctx.fillStyle = "rgba(15, 23, 42, 0.92)";
@@ -1451,7 +1593,6 @@ export class ChronoPrismGame {
     addBtn("sectors", "Sectors", VIRTUAL_W - padR - 175, btnY, 80, 36, "#38bdf8");
     addBtn("pause", this.mode === "paused" ? "Resume" : "Pause", VIRTUAL_W - padR - 87, btnY, 74, 36, "#fbbf24");
 
-    // Charge Progress Bar when Resonators are aligned
     if (this.chargeProgress > 0 && this.mode === "playing") {
       const bw = 260;
       const bh = 12;
@@ -1465,7 +1606,6 @@ export class ChronoPrismGame {
       ctx.strokeRect(bx, by, bw, bh);
     }
 
-    // Bottom prompt bar (dynamically adapts to last input device)
     ctx.fillStyle = "rgba(15, 23, 42, 0.78)";
     ctx.fillRect(padL, VIRTUAL_H - padB - 34, VIRTUAL_W - padL - padR, 34);
     ctx.fillStyle = "#cbd5e1";
@@ -1483,17 +1623,22 @@ export class ChronoPrismGame {
     }
     ctx.fillText(promptText, padL + 14, VIRTUAL_H - padB - 17);
 
-    // Save status notices (memory-only or storage full)
-    if (this.saves.memoryOnlyNotice || this.saves.storageFullNotice) {
+    let saveNotice = null;
+    if (this.saves.storageFullNotice) {
+      saveNotice = "Device storage full: progress cannot be saved.";
+    } else if (this.saves.newerVersionDetected) {
+      saveNotice = "Newer save detected: playing without overwriting.";
+    } else if (this.saves.readFailed) {
+      saveNotice = "Saves unavailable: retrying without overwriting.";
+    } else if (this.saves.memoryOnlyNotice) {
+      saveNotice = "Memory mode: progress won't be kept after closing.";
+    }
+    if (saveNotice) {
       ctx.textAlign = "right";
       ctx.fillStyle = "#fbbf24";
-      const msg = this.saves.storageFullNotice
-        ? "Device storage full: progress cannot be saved."
-        : "Memory mode: progress won't be kept after closing.";
-      ctx.fillText(msg, VIRTUAL_W - padR - 14, VIRTUAL_H - padB - 17);
+      ctx.fillText(saveNotice, VIRTUAL_W - padR - 14, VIRTUAL_H - padB - 17);
     }
 
-    // Touch controls (minimum >= 56 CSS px, positioned clear of screen edges)
     if (this.hasTouch || this.lastInputType === "touch") {
       addBtn(
         "rotate",
@@ -1515,7 +1660,6 @@ export class ChronoPrismGame {
       );
     }
 
-    // Modal Overlays: Victory, Pause, Sector Select
     if (this.mode === "victory") {
       ctx.fillStyle = "rgba(7, 9, 19, 0.82)";
       ctx.fillRect(0, 0, VIRTUAL_W, VIRTUAL_H);
@@ -1593,7 +1737,13 @@ export class ChronoPrismGame {
       ctx.fillStyle = "#22d3ee";
       ctx.font = "bold 24px sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText("SELECT HARMONIC SECTOR", VIRTUAL_W / 2, 132);
+      ctx.fillText("SELECT HARMONIC SECTOR", VIRTUAL_W / 2, 126);
+
+      if (this.playerProfile?.name) {
+        ctx.fillStyle = "#94a3b8";
+        ctx.font = "13px sans-serif";
+        ctx.fillText(`Pilot: ${this.playerProfile.name}`, VIRTUAL_W / 2, 150);
+      }
 
       for (let i = 0; i < SECTORS.length; i++) {
         const col = i % 4;
@@ -1638,10 +1788,11 @@ export class ChronoPrismGame {
         } else if (b.id === "toggle_audio") {
           this.sound.muted = !this.sound.muted;
           this.saves.state.muted = this.sound.muted;
-          this.saves.save();
+          if (this.sound.muted) this.sound.suspend();
+          this.saves.save({ mergeRemote: true });
         } else if (b.id === "toggle_motion") {
           this.saves.state.reducedMotion = !this.saves.state.reducedMotion;
-          this.saves.save();
+          this.saves.save({ mergeRemote: true });
         } else if (b.id === "start_endless") {
           this.endlessWave = 1;
           this.endlessScore = 0;
@@ -1690,8 +1841,11 @@ export class ChronoPrismGame {
     };
   }
 
-  bindEvents() {
-    const ro = new ResizeObserver(() => this.resize());
+  bindEvents({ standalone = false } = {}) {
+    const ro = new ResizeObserver(() => {
+      this.resize();
+      if (!this.arcadiblePaused) this.render();
+    });
     ro.observe(this.canvas);
     this.resize();
 
@@ -1706,6 +1860,7 @@ export class ChronoPrismGame {
     );
 
     window.addEventListener("keydown", (e) => {
+      if (this.arcadiblePaused) return;
       if (GAME_KEYS.has(e.code)) {
         e.preventDefault();
       }
@@ -1727,6 +1882,7 @@ export class ChronoPrismGame {
     });
 
     this.canvas.addEventListener("pointerdown", (e) => {
+      if (this.arcadiblePaused) return;
       const v = this.clientToVirtual(e.clientX, e.clientY);
       this.sound.unlock();
 
@@ -1757,6 +1913,7 @@ export class ChronoPrismGame {
     });
 
     this.canvas.addEventListener("pointermove", (e) => {
+      if (this.arcadiblePaused) return;
       const v = this.clientToVirtual(e.clientX, e.clientY);
       if (e.pointerType === "touch") {
         if (this.touchStick.active && e.pointerId === this.touchStick.id) {
@@ -1788,57 +1945,109 @@ export class ChronoPrismGame {
     window.addEventListener("pointerup", endPointer);
     window.addEventListener("pointercancel", endPointer);
 
-    // Pause and save on visibilitychange / blur / pagehide
-    document.addEventListener("visibilitychange", () => {
-      if (document.hidden) {
-        if (this.mode === "playing") this.mode = "paused";
-        this.sound.suspend();
-        this.saves.save();
-      }
-    });
-
-    window.addEventListener("blur", () => {
-      if (this.mode === "playing") this.mode = "paused";
-      this.sound.suspend();
-    });
-
-    window.addEventListener("pagehide", () => {
-      this.saves.save();
-    });
+    // On Arcadible, pause on `arcadible.on("pause")` alone. Off Arcadible
+    // (`arcadible.build === null`), fall back to `visibilitychange`.
+    if (standalone) {
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          this.handleArcadiblePause();
+        } else {
+          this.handleArcadibleResume();
+        }
+      });
+    }
 
     window.addEventListener("gamepadconnected", () => {
       this.lastInputType = "gamepad";
     });
   }
 
-  async start() {
-    this.bindEvents();
-    const loader = document.getElementById("boot-loader");
-    if (loader) {
-      loader.classList.add("hidden");
+  handleArcadiblePause() {
+    // Stop loop, go quiet, release held inputs, draw nothing over the game, and save.
+    this.arcadiblePaused = true;
+    this.stopLoop();
+    this.sound.suspend();
+    this.clearHeldInput();
+    return this.saves.save({ mergeRemote: false });
+  }
+
+  handleArcadibleResume() {
+    this.arcadiblePaused = false;
+    this.clearHeldInput();
+    if (this.mode !== "paused") {
+      this.sound.resume();
     }
+    this.startLoop();
+  }
 
-    // Initialize Arcadible SDK saves asynchronously without blocking first frame
-    this.saves.init().then(() => {
-      this.sound.muted = Boolean(this.saves.state.muted);
-    });
-
-    let lastTime = performance.now();
+  startLoop() {
+    if (this.frameId || this.arcadiblePaused) return;
+    this.lastFrameTime = performance.now();
+    this.accumulator = 0;
     const FIXED_STEP = 1 / 60;
-    let accumulator = 0;
 
     const frame = (now) => {
-      const elapsed = Math.min(0.1, (now - lastTime) / 1000);
-      lastTime = now;
-      accumulator += elapsed;
-      while (accumulator >= FIXED_STEP) {
+      this.frameId = 0;
+      if (this.arcadiblePaused) return;
+      const elapsed = Math.min(0.1, (now - this.lastFrameTime) / 1000);
+      this.lastFrameTime = now;
+      this.accumulator += elapsed;
+      while (this.accumulator >= FIXED_STEP) {
         this.update(FIXED_STEP);
-        accumulator -= FIXED_STEP;
+        this.accumulator -= FIXED_STEP;
       }
       this.render();
-      requestAnimationFrame(frame);
+      if (!this.arcadiblePaused) {
+        this.frameId = requestAnimationFrame(frame);
+      }
     };
-    requestAnimationFrame(frame);
+    this.frameId = requestAnimationFrame(frame);
+  }
+
+  stopLoop() {
+    if (this.frameId) {
+      cancelAnimationFrame(this.frameId);
+      this.frameId = 0;
+    }
+  }
+
+  async start() {
+    // Hold Arcadible's splash screen before awaiting anything else.
+    await arcadible.init({ splash: true });
+
+    try {
+      this.playerProfile = arcadible.players.primary;
+
+      arcadible.on("pause", () => this.handleArcadiblePause());
+      arcadible.on("resume", () => this.handleArcadibleResume());
+
+      this.bindEvents({ standalone: arcadible.build === null });
+
+      arcadible.splash.progress(0.5);
+      await this.saves.init();
+      this.sound.muted = Boolean(this.saves.state.muted);
+
+      // Start returning players on their frontier unlocked sector.
+      const maxUnlocked = Math.max(
+        1,
+        Math.min(SECTORS.length, Number(this.saves.state.unlockedSector) || 1)
+      );
+      let startIdx = 0;
+      for (let i = 0; i < maxUnlocked; i++) {
+        startIdx = i;
+        if (!this.saves.state.sectorStars[SECTORS[i].id]) {
+          break;
+        }
+      }
+      this.loadSector(startIdx, false);
+    } finally {
+      // Draw the first frame behind Arcadible's splash before hiding it.
+      this.resize();
+      this.render();
+      arcadible.splash.progress(1);
+      await arcadible.splash.hide();
+      this.startLoop();
+    }
   }
 }
 
@@ -1846,7 +2055,7 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
   const canvas = document.getElementById("game-canvas");
   if (canvas) {
     const game = new ChronoPrismGame(canvas);
-    game.start();
     window.__chronoPrism = game;
+    game.start();
   }
 }

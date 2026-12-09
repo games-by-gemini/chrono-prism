@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
-import { SECTORS } from "../.arcadible-public/main.js";
+import { SECTORS } from "../main.js";
 
 // CRC32 table for PNG encoding
 const crcTable = new Uint32Array(256);
@@ -427,8 +428,9 @@ for (const s of SECTORS) {
 }
 console.log("Verified all 12 sectors in SECTORS.");
 
-const artDir = path.resolve("/home/agent/game/.arcadible");
-const galDir = path.resolve("/home/agent/game/.arcadible/gallery");
+const rootDir = fileURLToPath(new URL("..", import.meta.url));
+const artDir = path.join(rootDir, ".arcadible");
+const galDir = path.join(artDir, "gallery");
 fs.mkdirSync(galDir, { recursive: true });
 
 // 1. icon.png (1024 x 1024, 1:1, no text, inside 102px margin)
@@ -532,3 +534,4 @@ scenes.forEach((sc, i) => {
 });
 
 console.log("Generated all .arcadible art and gallery screenshots successfully.");
+process.exit(0);

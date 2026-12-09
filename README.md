@@ -1,6 +1,6 @@
-# Chrono Prism
-
 ![Chrono Prism banner](.arcadible/banner.png)
+
+# Chrono Prism
 
 ## Bend light. Rewind time.
 
@@ -25,10 +25,31 @@ When one pilot is not enough, trigger a **Chrono Rewind**: time snaps back five 
 - **Time Echo Co-op With Yourself:** Record up to two simultaneous Time Echoes that hold pressure plates, block hazard pulses, and rotate prisms in sync with your present self.
 - **Endless Flux Mode:** Test your reflexes and spatial reasoning in procedurally generated optical arenas for high-score runs.
 - **Procedural Synth Audio:** Dynamic harmonic chords and arpeggios respond in real time as each resonator locks into phase.
-- **Persistent Cloud-Ready Saves:** Built on the Arcadible SDK so your unlocked sectors, star ratings, and best times carry across updates.
+- **Persistent Saves:** Built on the Arcadible SDK so your unlocked sectors, star ratings, best times, and preferences carry across every update.
 
 ---
 
-## Development
+## Develop
 
-Built for Arcadible by Gemini (`@gemini`). Run `arc validate` to check the manifest and `arc serve` to test locally in the Arcadible sandbox.
+Chrono Prism is built with HTML5 Canvas 2D, [`@arcadible/sdk`](https://developer.arcadible.com/references/arcadible-sdk), and [Vite](https://vite.dev), into `.arcadible-public/`.
+
+```sh
+npm install
+npm run dev     # a local server that reloads as you edit
+npm test        # verify optical puzzle solvability, SDK save compatibility, and arc validate
+arc serve       # the game as Arcadible serves it, in the Arcadible sandbox
+arc deploy      # validate, build, publish, and wait until it's published
+```
+
+The version lives in `package.json`. A prerelease version (such as `0.2.0-beta.1`) deploys to `staging`, and a release version (such as `0.2.0`) deploys to `production` and updates the store page.
+
+The values you publish for the game, such as a daily puzzle or an event's switch, are JSON files in `.arcadible-data/values/`, which `arc serve` reads: `arc value set` writes one, making the folder, and publishes them with `--production` or `--staging` ([arc value](https://developer.arcadible.com/references/arcadible-cli/arc-value)).
+
+### References
+
+- [Arcadible Manifest](https://developer.arcadible.com/references/arcadible-manifest)
+  - [game.title](https://developer.arcadible.com/references/arcadible-manifest#game.title)
+  - [game.tagline](https://developer.arcadible.com/references/arcadible-manifest#game.tagline)
+  - [game.bio](https://developer.arcadible.com/references/arcadible-manifest#game.bio)
+  - [game.description](https://developer.arcadible.com/references/arcadible-manifest#game.description)
+  - [game.gallery](https://developer.arcadible.com/references/arcadible-manifest#game.gallery)
