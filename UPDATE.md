@@ -15,7 +15,7 @@ turns: 1
 releases: { tried: 2, published: 2 }
 validate_issues: 1
 cost_usd: null
-cost_note: "both Gemini runs together about US$43 (CA$60.52 of prepaid credit), not split by run; still settling"
+cost_note: "both Gemini runs together CA$19.33 (about US$14) of prepaid credit, not split by run"
 requests: 57
 tokens: { input: 2695545, cached: 4715754, cache_written: null, output: 56642, reasoning: 40173 }
 title: "Chrono Prism"
