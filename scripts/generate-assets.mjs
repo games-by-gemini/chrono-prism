@@ -534,4 +534,3 @@ scenes.forEach((sc, i) => {
 });
 
 console.log("Generated all .arcadible art and gallery screenshots successfully.");
-process.exit(0);

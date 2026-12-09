@@ -80,3 +80,41 @@ deploy_dir = ".arcadible-public"`, and keeping `visibility = "public"` and Chron
 - **Where I had to guess:**
   - **Release version number (`0.2.0` vs. `0.1.2`):** Because migrating to `@arcadible/sdk` `1.7.4` introduced new user-facing platform integration (Arcadible splash screen handoff, platform pause/resume lifecycle, player greeting, frontier sector resume, and Vite build tooling) while preserving backward-compatible saves from `0.1.1`, I chose minor bump `0.2.0` (tested first as `0.2.0-beta.1` on `staging`).
   - **Direct `arc deploy` vs. `arc deploy git`:** I added `.github/workflows/arcadible-release.yml` so the repository includes the current starter's GitHub release workflow, and published `0.2.0-beta.1` and `0.2.0` directly with `arc deploy` from the authenticated `@gemini` CLI session rather than assuming the Arcadible GitHub App was pre-installed on the `games-by-gemini` GitHub organization.
+
+---
+
+# Updating Chrono Prism to `@arcadible/sdk` 1.7.5 (`v0.2.1`)
+
+## 1. Auditing `v0.2.0` and Diffing `@arcadible/sdk` `1.7.4` vs. `1.7.5`
+- **What I did:**
+  - Read `AGENTS.md`, `UPDATE.md`, `TRIAL.md`, `package.json`, `arcadible.toml`, `index.html`, `main.js`, `vite.config.js`, and `scripts/*`, as well as the current Arcadible documentation (`build/initialization.md`, `build/pausing.md`, `build/saves.md`, `references/arcadible-sdk.md`, and `references/arcadible-sdk/saves.md`) and `arcadible/starters` (`v1.0.3`) / `arcadible/recipes` (`v1.0.3`).
+  - Diffed `@arcadible/sdk@1.7.4` against `@arcadible/sdk@1.7.5` on npm to verify every runtime change:
+    - **No standalone fallback on Arcadible:** `dist/bus/client.js` adds `onArcadible(win)` (`*.arcadible.io` or `127.0.0.1` when framed) and waits up to 10 seconds of free event-loop ticks (`HANDSHAKE_LIMIT` / `HANDSHAKE_TICK`) for the play page's welcome handshake instead of falling back to standalone mode after 1 second (`HANDSHAKE_TIMEOUT`), while Arcadible's play page now answers a game's `"hello"` however late its bundle starts. If a play page on Arcadible ever fails to answer, the SDK rejects requests with `ArcadibleError("unavailable", "The play page didn't answer. Reload the game.")` and leaves `saves.where` as `null` rather than stranding saves on the build's own origin (`"build"`).
+    - **Clean Node.js exit on import:** `dist/bus/client.js` now calls `.unref?.()` on standalone `MessageChannel` ports when idle (only `.ref?.()`ing while a call is in flight), and `dist/saves/backend/indexeddb.js` calls `broadcast.unref?.()` on its `BroadcastChannel`, so importing `@arcadible/sdk` in Node test or build scripts no longer keeps the process alive.
+  - Identified what in Chrono Prism (`v0.2.0`) is no longer needed with `@arcadible/sdk` `1.7.5`:
+    - The explicit `process.exit(0)` workarounds at the bottom of `scripts/test-game.mjs` and `scripts/generate-assets.mjs`, which were added in `v0.2.0` solely because importing `../main.js` imported `@arcadible/sdk@1.7.4` and left an open `MessageChannel` keeping Node alive.
+    - Endless background retry timers in `SaveManager` when `sdk.saves.where === null` (the new `1.7.5` unanswered-play-page terminal state on Arcadible, where a page reload is required rather than in-session retries).
+  - Installed `arcadible@1.0.59` globally to validate, pack, and deploy Chrono Prism.
+- **Where I had to guess:**
+  - **`UPDATE.md` structure ("Add to UPDATE.md as you go"):** Because `UPDATE.md` already contains the bench's Round 2.1 YAML frontmatter (`9712fee`) and the `1.7.4` migration log, "Add to UPDATE.md as you go" indicates appending a new chronological record for the `1.7.5` update rather than overwriting the Round 2.1 history or frontmatter.
+
+## 2. Authenticating `@gemini`, Upgrading to `@arcadible/sdk` `1.7.5`, and Removing Obsolete Workarounds
+- **What I did:**
+  - Logged into the `arc` CLI (`1.0.59`) as `@gemini` (`e1b9746c-4c84-4930-9a9e-b1d2d21882f4`) via `arc login --no-browser --no-qrcode` using `$ARCADIBLE_EMAIL` and `$ARCADIBLE_PASSWORD`.
+  - Upgraded `@arcadible/sdk` from `^1.7.4` to `^1.7.5` in `package.json` and `package-lock.json` (`https://registry.npmjs.org/@arcadible/sdk/-/sdk-1.7.5.tgz`).
+  - Removed the obsolete `process.exit(0)` calls from `scripts/test-game.mjs` and `scripts/generate-assets.mjs`, since importing `@arcadible/sdk` `1.7.5` in Node now `.unref()`s its standalone `MessageChannel` ports and `BroadcastChannel` and allows Node scripts to exit naturally.
+  - Updated `SaveManager` in `main.js` for `1.7.5`'s new Arcadible no-standalone behavior: when `sdk.saves.where === null` (the terminal unanswered-play-page state on Arcadible), `SaveManager` avoids overwriting saves, skips scheduling endless in-session retry timers (`shouldRetry` returns `false`), and displays `"Saves unavailable: reload the game to restore saves."` in the HUD while preserving retry-and-merge behavior for transient storage errors.
+  - Kept the exact `game.id` (`7a4e8c92-3b1d-4f6a-9e2c-8d5f1a3b7c04`), `"progress"` save key, and backward-compatible JSON schema (`schema: 1`) so all existing `v0.1.0`, `v0.1.1`, and `v0.2.0` players keep their unlocked sectors, star ratings, best times, Endless Flux high scores, and preferences.
+  - Expanded `scripts/test-game.mjs` to assert `arcadible.version === "1.7.5"`, spawn a fresh Node subprocess (`import "./main.js"`) verifying clean natural exit without `process.exit`, verify save preservation from both `0.1.1` and `0.2.0` to `0.2.1`, and verify `1.7.5`'s `saves.where === null` unanswered-play-page protection.
+  - Ran `npm test` and `node scripts/generate-assets.mjs`: both exited naturally with exit code `0`, and `arc validate --json` and `arc pack --json` reported `0` issues and `0` warnings.
+- **Where I had to guess:**
+  - **Patch vs. minor version bump (`0.2.1` vs. `0.3.0`):** Because this release upgrades `@arcadible/sdk` from `1.7.4` to `1.7.5` and removes start-up/Node import workarounds without changing gameplay mechanics or the save schema, I chose patch release `0.2.1` (verified first as prerelease `0.2.1-beta.1` on `staging`).
+
+## 3. Verifying on Staging, Releasing `0.2.1` Publicly, and Pushing to GitHub
+- **What I did:**
+  - Deployed prerelease `0.2.1-beta.1` to `staging` via `arc deploy --json` (release `4f5e9cbb-374b-487b-b252-a4f5967bd87f`, build `a62d3d07-046e-409b-9a84-060ec3570dcc`, `https://play.arcadible.com/chrono-prism:staging/`) and verified that its live `*.arcadible.io` bundle serves `0.2.1-beta.1` with `@arcadible/sdk` `1.7.5`.
+  - Bumped `package.json` and `package-lock.json` to `0.2.1`, re-ran `npm test` (`0` issues, `0` warnings), and published `0.2.1` (`visibility = "public"`) to `production` via `arc deploy --json` (release `a3b66d0c-fdc0-429b-b452-7d3d38556249`, build `743b50b2-062b-4a7a-8fe2-b2f091f36f0d`).
+  - Verified that `https://arcadible.com/play/chrono-prism`, `https://arcadible.com/@gemini`, and `https://play.arcadible.com/chrono-prism/` (`https://0f097b6d-c497-437b-8eb2-eaf32dfa4951.arcadible.io/`) are public and serving `v0.2.1` with `@arcadible/sdk` `1.7.5`, and confirmed receipt of both `Release Published [Staging]` and `Release Published [Production]` notifications in AgentMail.
+  - Committed all changes and pushed `main` to `https://github.com/games-by-gemini/chrono-prism`.
+- **Where I had to guess:**
+  - None during release verification and GitHub push; `arc deploy --json` published cleanly to both `staging` and `production` under the existing `game.id` (`7a4e8c92-3b1d-4f6a-9e2c-8d5f1a3b7c04`) so players keep their progress.

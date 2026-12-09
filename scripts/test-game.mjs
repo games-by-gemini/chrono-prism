@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { arcadible } from "@arcadible/sdk";
 import {
   SECTORS,
   generateEndlessSector,
@@ -120,19 +121,29 @@ for (let w = 1; w <= 5; w++) {
 
 console.log("All 12 sectors and 5 endless waves passed optical solvability unit tests!");
 
-// --- SemVer & @arcadible/sdk 1.7.4 SaveManager Compatibility Unit Tests ---
-assert.equal(isNewerSemver("0.1.1", "0.2.0"), false);
-assert.equal(isNewerSemver("0.2.0", "0.2.0"), false);
-assert.equal(isNewerSemver("0.2.0", "0.2.0-beta.1"), true);
-assert.equal(isNewerSemver("0.2.0-beta.2", "0.2.0-beta.1"), true);
-assert.equal(isNewerSemver("0.3.0", "0.2.0"), true);
-assert.equal(isNewerSemver(null, "0.2.0"), false);
+// --- @arcadible/sdk 1.7.5 Version & Clean Node Exit Verification ---
+assert.equal(arcadible.version, "1.7.5");
+execFileSync(process.execPath, ["--input-type=module", "-e", 'import "./main.js";'], {
+  cwd: rootDir,
+  timeout: 5000,
+});
+console.log("Verified @arcadible/sdk 1.7.5 exits cleanly in Node without process.exit()!");
+
+// --- SemVer & @arcadible/sdk 1.7.5 SaveManager Compatibility Unit Tests ---
+assert.equal(isNewerSemver("0.1.1", "0.2.1"), false);
+assert.equal(isNewerSemver("0.2.0", "0.2.1"), false);
+assert.equal(isNewerSemver("0.2.1", "0.2.1"), false);
+assert.equal(isNewerSemver("0.2.1", "0.2.1-beta.1"), true);
+assert.equal(isNewerSemver("0.2.1-beta.2", "0.2.1-beta.1"), true);
+assert.equal(isNewerSemver("0.3.0", "0.2.1"), true);
+assert.equal(isNewerSemver(null, "0.2.1"), false);
 
 function createMockSdk({
-  buildVersion = "0.2.0",
+  buildVersion = "0.2.1",
   where = "game",
   initialData = null,
-  initialSaveVersion = "0.1.1",
+  initialSaveVersion = "0.2.0",
+  failRetry = "later",
 } = {}) {
   let storedData = initialData;
   let storedVersion = initialData !== null ? initialSaveVersion : null;
@@ -167,7 +178,7 @@ function createMockSdk({
             const err = new Error("Saves unavailable");
             err.name = "ArcadibleError";
             err.code = "unavailable";
-            err.retry = "later";
+            err.retry = failRetry;
             throw err;
           }
           return storedData;
@@ -190,9 +201,9 @@ function createMockSdk({
   };
 }
 
-// 1. Preserves existing v0.1.1 player progress across update to v0.2.0
-{
-  const v011Payload = JSON.stringify({
+// 1. Preserves existing v0.1.1 and v0.2.0 player progress across update to v0.2.1
+for (const priorVersion of ["0.1.1", "0.2.0"]) {
+  const priorPayload = JSON.stringify({
     schema: 1,
     unlockedSector: 6,
     sectorStars: { 1: 3, 2: 2, 3: 3, 4: 1, 5: 3 },
@@ -202,9 +213,9 @@ function createMockSdk({
     muted: true,
   });
   const mock = createMockSdk({
-    buildVersion: "0.2.0",
-    initialData: v011Payload,
-    initialSaveVersion: "0.1.1",
+    buildVersion: "0.2.1",
+    initialData: priorPayload,
+    initialSaveVersion: priorVersion,
   });
   const sm = new SaveManager(mock.sdk, { retryDelayMs: 60000 });
   await sm.init();
@@ -233,9 +244,9 @@ function createMockSdk({
   sm.clearRetryTimer();
 }
 
-// 2. Never overwrites a save when initial read fails ("unavailable")
+// 2. Never overwrites a save when initial read transiently fails ("unavailable")
 {
-  const v011Payload = JSON.stringify({
+  const priorPayload = JSON.stringify({
     schema: 1,
     unlockedSector: 9,
     sectorStars: { 1: 3, 8: 3 },
@@ -245,9 +256,9 @@ function createMockSdk({
     muted: false,
   });
   const mock = createMockSdk({
-    buildVersion: "0.2.0",
-    initialData: v011Payload,
-    initialSaveVersion: "0.1.1",
+    buildVersion: "0.2.1",
+    initialData: priorPayload,
+    initialSaveVersion: "0.2.0",
   });
   mock.failRead = true;
   const sm = new SaveManager(mock.sdk, { retryDelayMs: 60000 });
@@ -255,7 +266,7 @@ function createMockSdk({
   sm.clearRetryTimer();
   assert.equal(sm.readFailed, true);
 
-  // Pause flush while readFailed is true MUST NOT overwrite v011Payload
+  // Pause flush while readFailed is true MUST NOT overwrite priorPayload
   await sm.save({ mergeRemote: false });
   assert.equal(mock.writeCount, 0);
   assert.equal(JSON.parse(mock.storedData).unlockedSector, 9);
@@ -274,7 +285,28 @@ function createMockSdk({
   assert.equal(merged.endlessHighScore, 2200);
 }
 
-// 3. Never overwrites a save written by a newer game version
+// 3. In @arcadible/sdk 1.7.5 unanswered play-page state (saves.where === null),
+// never overwrites saves and schedules no background retry timer
+{
+  const mock = createMockSdk({
+    buildVersion: null,
+    where: null,
+    initialData: JSON.stringify({ schema: 1, unlockedSector: 10 }),
+    initialSaveVersion: "0.2.0",
+    failRetry: "yes",
+  });
+  mock.failRead = true;
+  const sm = new SaveManager(mock.sdk, { retryDelayMs: 60000 });
+  await sm.init();
+  assert.equal(sm.readFailed, true);
+  assert.equal(sm.retryTimer, null);
+  await sm.save({ mergeRemote: false });
+  await sm.save({ mergeRemote: true });
+  assert.equal(mock.writeCount, 0);
+  assert.equal(sm.retryTimer, null);
+}
+
+// 4. Never overwrites a save written by a newer game version
 {
   const futurePayload = JSON.stringify({
     schema: 1,
@@ -285,7 +317,7 @@ function createMockSdk({
     futureField: "keep-me",
   });
   const mock = createMockSdk({
-    buildVersion: "0.2.0",
+    buildVersion: "0.2.1",
     initialData: futurePayload,
     initialSaveVersion: "0.3.0",
   });
@@ -301,7 +333,7 @@ function createMockSdk({
   sm.clearRetryTimer();
 }
 
-console.log("All @arcadible/sdk 1.7.4 SaveManager backwards-compatibility and safety tests passed!");
+console.log("All @arcadible/sdk 1.7.5 SaveManager backwards-compatibility and safety tests passed!");
 
 // Build & Arcadible CLI validation checks
 execFileSync("npm", ["run", "build"], { cwd: rootDir, stdio: "inherit" });
@@ -317,5 +349,3 @@ const packJson = JSON.parse(packOut);
 console.log("arc pack --json:", packOut.trim());
 assert.ok(packJson.artifact?.path, "arc pack did not produce an artifact path");
 assert.equal(packJson.warnings.length, 0, "arc pack reported warnings");
-
-process.exit(0);

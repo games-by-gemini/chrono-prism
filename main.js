@@ -1,5 +1,5 @@
 // Chrono Prism — Original Optical-Temporal Arcade Puzzle Game for Arcadible
-// Updated for @arcadible/sdk 1.7.4 (splash lifecycle, saves across versions,
+// Updated for @arcadible/sdk 1.7.5 (splash lifecycle, saves across versions,
 // Arcadible pause/resume, and player identity).
 
 import { arcadible, isArcadibleError } from "@arcadible/sdk";
@@ -449,6 +449,9 @@ export class SaveManager {
   }
 
   shouldRetry(err) {
+    if (this.sdk?.saves?.where === null) {
+      return false;
+    }
     if (isArcadibleError(err)) {
       return err.retry === "yes" || err.retry === "later";
     }
@@ -1629,7 +1632,10 @@ export class ChronoPrismGame {
     } else if (this.saves.newerVersionDetected) {
       saveNotice = "Newer save detected: playing without overwriting.";
     } else if (this.saves.readFailed) {
-      saveNotice = "Saves unavailable: retrying without overwriting.";
+      saveNotice =
+        this.saves.sdk?.saves?.where === null
+          ? "Saves unavailable: reload the game to restore saves."
+          : "Saves unavailable: retrying without overwriting.";
     } else if (this.saves.memoryOnlyNotice) {
       saveNotice = "Memory mode: progress won't be kept after closing.";
     }
